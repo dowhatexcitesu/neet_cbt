@@ -2,7 +2,6 @@
 
 
 
-
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -521,7 +520,7 @@
         <div class="nav-group-label">Main Menu</div>
         <div class="nav-tab active" id="tab-dashboard" onclick="switchMainView('dashboard-view', this)">🏠 Overview</div>
         <div class="nav-tab" id="tab-attempts" onclick="switchMainView('attempts-view', this); window.renderHistoryVault();">📝 My Attempts</div>
-        <div class="nav-tab" id="tab-analytics" onclick="switchMainView('analytics-view', this); window.loadAnalyticsHub();">📊 Analytics</div>
+        <div class="nav-tab" id="tab-analytics" onclick="switchMainView('analytics-view', this);">📊 Analytics</div>
         <div class="nav-group-label">Practice & Tests</div>
         <div class="nav-tab" id="tab-browse" onclick="switchMainView('browse-view', this); window.loadOfficialCloudTests();">📚 Browse Tests</div>
         <div class="nav-tab" id="tab-leaderboard" onclick="switchMainView('leaderboard-view', this); window.renderLeaderboard();">🏆 Rank Leaderboard</div>
@@ -692,6 +691,11 @@
     <!-- 1B. ANALYTICS VAULT VIEW (trend + accuracy + speed charts, sourced entirely from Firestore) -->
     <div id="analytics-view" class="view-panel section-container">
         <div class="header-section"><h1>📊 Performance Analytics Vault</h1><p>Track your score trend, accuracy, and subject-wise speed across every saved attempt.</p></div>
+
+        <div style="display:flex; gap:14px; flex-wrap:wrap; align-items:center; margin-bottom:12px; font-size:13px;">
+            <label>Show <select onchange="window.setChartRange(this.value)" style="background:var(--bg-body); color:inherit; padding:4px 8px; border-radius:6px;"><option value="all">All</option><option value="60">Last 60</option><option value="30">Last 30</option></select></label>
+            <label><input type="checkbox" onchange="window.setChartBucket(this.checked)"> Average into groups (when over 60)</label>
+        </div>
 
         <div class="grid-2">
             <div class="card">
@@ -1106,6 +1110,7 @@
 
         onAuthStateChanged(auth, (user) => {
             window.currentUser = user;
+            window.dispatchEvent(new Event('auth-changed'));
             if (user) {
                 document.getElementById('guest-intercept-modal').style.display = 'none';
                 document.getElementById('auth-actions').style.display = 'none';
@@ -1131,6 +1136,7 @@
             formData.append("file", file);
             formData.append("upload_preset", CLOUDINARY_PRESET);
             const res = await fetch(`https://api.cloudinary.com/v1_1/${CLOUDINARY_CLOUD_NAME}/auto/upload`, { method: "POST", body: formData });
+            if (!res.ok) throw new Error(`Cloudinary upload failed (HTTP ${res.status})`);
             return (await res.json()).secure_url;
         }
 
@@ -1164,7 +1170,7 @@
                 document.getElementById('admin-key-string').value = '';
                 document.getElementById('admin-test-duedate').value = '';
                 window.loadAdminTests();
-                window.loadOfficialCloudTests();
+                window.refreshData({ tests: true });
             } catch (error) { alert(error.message); } 
             finally { btn.innerText = "Deploy Test to Cloud Database"; btn.disabled = false; }
         };
@@ -1193,73 +1199,20 @@
 
         window.deleteCloudTest = async function(testId, title) {
             if (!confirm(`Delete "${title}" permanently? Students' already-saved results for it are NOT deleted — only the live test listing.`)) return;
+            // NOTE: the QP file stays on Cloudinary. Deleting it needs a signed request (API secret),
+            // which cannot be done safely from client code using an unsigned preset.
             await deleteDoc(doc(db, "cloud_tests", testId));
             window.loadAdminTests();
-            window.loadOfficialCloudTests();
+            window.refreshData({ tests: true });
         };
 
         window.loadOfficialCloudTests = async function() {
             if (!db || !window.currentUser) return;
-            const container = document.getElementById('available-tests-container');
-            container.innerHTML = "";
-            const q = query(collection(db, "cloud_tests"), orderBy("createdAt", "desc"));
-            const querySnapshot = await getDocs(q);
-            if (querySnapshot.empty) { container.innerHTML = `<p style="color: var(--text-muted); font-size: 14px; padding-left: 10px;">No cloud tests published yet.</p>`; return; }
-
-            for (const docSnap of querySnapshot.docs) {
-                const data = docSnap.data();
-                const testId = docSnap.id;
-                const now = new Date();
-                const due = data.dueDate ? new Date(data.dueDate) : null;
-                const pastDue = due ? now >= due : true; // no due date = always treated as open practice
-
-                let alreadyAttempted = false;
-                if (!pastDue) {
-                    const attemptSnap = await getDocs(query(collection(db, "users", window.currentUser.uid, "vault"), where("cloudTestId", "==", testId)));
-                    alreadyAttempted = !attemptSnap.empty;
-                }
-
-                // Check if there's a saved (unfinished) session for this cloud test
-                let hasSavedSession = false;
-                let sessionSummary = null;
-                const sessionSnap = await getDoc(doc(db, "users", window.currentUser.uid, "sessions", testId));
-                if (sessionSnap.exists()) {
-                    hasSavedSession = true;
-                    const sd = sessionSnap.data();
-                    const respCount = Object.keys(sd.responses || {}).length;
-                    const minsLeft = Math.floor((sd.timeLeft || 0) / 60);
-                    sessionSummary = { respCount, minsLeft, savedAt: sd.savedAt };
-                }
-
-                const dueLabel = due ? `Due ${due.toLocaleDateString()} ${due.toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'})}` : 'Always open';
-                let actionHTML;
-                if (alreadyAttempted && !pastDue) {
-                    actionHTML = `<button class="btn btn-outline" style="width:100%; margin-top:auto;" disabled>✅ Attempted — reattempt unlocks after due date</button>`;
-                } else {
-                    const label = pastDue && alreadyAttempted ? "🔁 Reattempt (Practice)" : "Launch Exam";
-                    actionHTML = `<button class="btn" style="width:100%; margin-top:auto;" onclick="window.fetchAndStartCloudTest('${testId}')">${label}</button>`;
-                }
-
-                // Manual tick-mark checkbox (instead of auto) — lets the student personally
-                // mark a cloud test as "done / reviewed" rather than the system deciding.
-                const isChecked = alreadyAttempted ? 'checked' : '';
-                const tickHTML = `<input type="checkbox" class="tick-checkbox" title="Mark as reviewed (manual)" ${isChecked} onchange="window.toggleCloudTestTick('${testId}', this.checked)">`;
-
-                // If there's a saved unfinished session, show a small badge on the card
-                const sessionBadge = hasSavedSession
-                    ? `<div style="font-size:11px; color:var(--warning); font-weight:600; margin-top:6px; background:#fef3c7; padding:4px 8px; border-radius:6px; border:1px solid #fde68a;">⏸️ Unfinished attempt saved — ${sessionSummary.respCount} answered, ${sessionSummary.minsLeft}m left</div>`
-                    : '';
-
-                container.innerHTML += `
-                    <div class="test-card">
-                        ${tickHTML}
-                        <h3>${data.title}</h3>
-                        <p>⏱️ ${data.duration} Mins</p>
-                        <p style="font-size:11px; color:var(--text-muted);">${dueLabel}</p>
-                        ${sessionBadge}
-                        ${actionHTML}
-                    </div>`;
-            }
+            const [tests] = await Promise.all([window.getCloudTests(), window.getVaultRecords()]);
+            window._cloudTestCache = tests;
+            const ovCount = document.getElementById('ov-test-count');
+            if (ovCount) ovCount.innerText = tests.length + ' tests available';
+            // Cards are rendered by filterCloudTests() in the planner wrapper.
         };
 
         // Manual tick-mark toggle: stores the student's personal "reviewed" flag in a
@@ -1804,6 +1757,7 @@
                     cloudTestId: cloudTestId || null,
                     createdAt: new Date().toISOString()
                 });
+            window.invalidateVault();
                 return docRef.id;
             } catch (error) { return null; }
         };
@@ -1813,15 +1767,16 @@
             const raw = document.getElementById('key-update-input').value.trim();
             if (!raw) return alert("Paste an answer key first (comma separated).");
             const keyArr = raw.split(',').map(s => s.trim());
-            if (keyArr.length !== totalQuestions) {
-                if (!confirm(`This key has ${keyArr.length} entries but the test has ${totalQuestions} questions. Save anyway? (Questions past the key's length won't be scored.)`)) return;
+            const subjects = window.getSubjects(window.currentResponses || {}, keyArr, window.currentCustomRanges);
+            const expected = window.layoutTotal(subjects);
+            if (keyArr.length !== expected) {
+                if (!confirm(`This key has ${keyArr.length} entries but the test has ${expected} questions. Save anyway? (Questions past the key's length won't be scored.)`)) return;
             }
 
             const btn = event.target;
             btn.innerText = "Rescoring...";
 
             window.currentAnswerKey = keyArr;
-            const subjects = window.getSubjects(window.currentResponses || {}, keyArr, window.currentCustomRanges);
             let marks = 0;
             subjects.forEach(sub => { marks += calcSubjectStats(sub, window.currentResponses || {}, keyArr, true).marks; });
 
@@ -1832,8 +1787,7 @@
             setTimeout(() => btn.innerText = "Save & Rescore", 1500);
 
             renderResultGrid();       // redraw this result with real correct/wrong now visible
-            window.renderHistoryVault();  // refresh the score shown in the dashboard table
-            if (typeof window.loadAnalyticsHub === 'function') window.loadAnalyticsHub(); // refresh trend/mistake vault too
+            await window.refreshData({ tests: false }).catch(e => console.warn(e)); // Overview, Attempts and Analytics
         };
 
         window.saveVaultNote = async function(event) {
@@ -1852,11 +1806,13 @@
             await updateDoc(doc(window.db, "users", window.currentUser.uid, "vault", window.activeHistoryDocId), { notes: noteText, topics: topics });
             btn.innerText = "✅ Saved Successfully!";
             setTimeout(() => btn.innerText = "💾 Save Notes & Topic Tags", 2000);
+            await window.refreshData({ tests: false }).catch(e => console.warn(e));
         };
 
         // Updated to load the saved subjectTimingMetrics from the document so the
         // result breakdown shows the archived time/speed data when viewing history.
         window.viewHistoricalSheet = async function(docId) {
+            if (!window.currentUser || !window.db) return;
             window.currentReviewPdfUrl = window.activeQpUrl || null;
             const docSnap = await getDoc(doc(window.db, "users", window.currentUser.uid, "vault", docId));
             if (docSnap.exists()) {
@@ -1905,30 +1861,19 @@
         window.renderHistoryVault = async function() {
             const tbody = document.getElementById('history-rows');
             if (!window.currentUser || !window.db) return;
-            const q = query(collection(window.db, "users", window.currentUser.uid, "vault"), orderBy("createdAt", "desc"));
-            const snapshot = await getDocs(q);
+            const records = (await window.getVaultRecords()).slice().reverse();
             let html = "";
-            snapshot.forEach(d => {
-                const h = d.data();
-                const hSubjects = window.subjectsForRecord(h);
-                const hTotal = window.layoutTotal(hSubjects);
-                const hMax = window.maxMarksFor(hSubjects);
-                let scoreLabel = `Att: ${h.attempted}/${hTotal}`;
-                if (typeof h.marks === 'number') {
-                    scoreLabel = `${h.marks}/${hMax} (Att: ${h.attempted}/${hTotal})`;
-                } else if (h.savedKey && h.savedKey.length > 0) {
-                    const subjects = window.subjectsForRecord(h);
-                    let marks = 0;
-                    subjects.forEach(sub => { marks += calcSubjectStats(sub, h.responses || {}, h.savedKey, true).marks; });
-                    scoreLabel = `${marks}/${hMax} (Att: ${h.attempted}/${hTotal})`;
-                }
+            records.forEach(h => {
+                const { total, max, marks } = h.summary;
+                const shown = typeof h.marks === 'number' ? h.marks : (h.savedKey && h.savedKey.length ? marks : null);
+                const scoreLabel = shown === null ? `Att: ${h.attempted}/${total}` : `${shown}/${max} (Att: ${h.attempted}/${total})`;
                 html += `<tr>
                     <td style="font-weight: 600;">${h.title}</td>
                     <td style="color: var(--text-muted); font-size: 12px;">${h.timeStr}</td>
                     <td>${scoreLabel}</td>
                     <td style="display:flex; gap:6px; flex-wrap:wrap;">
-                        <button class="btn btn-outline" style="padding: 4px 10px; font-size: 11px;" onclick="window.viewHistoricalSheet('${d.id}')">View Breakdown</button>
-                        <button class="btn btn-outline" style="padding: 4px 10px; font-size: 11px; color: var(--danger); border-color: var(--danger);" onclick="window.deleteVaultRecord('${d.id}', '${(h.title||'').replace(/'/g,"\\'")}')">🗑️ Delete</button>
+                        <button class="btn btn-outline" style="padding: 4px 10px; font-size: 11px;" onclick="window.viewHistoricalSheet('${h.id}')">View Breakdown</button>
+                        <button class="btn btn-outline" style="padding: 4px 10px; font-size: 11px; color: var(--danger); border-color: var(--danger);" onclick="window.deleteVaultRecord('${h.id}', '${(h.title||'').replace(/'/g,"\\'")}')">🗑️ Delete</button>
                     </td>
                 </tr>`;
             });
@@ -1939,9 +1884,7 @@
             if (!window.currentUser || !window.db) return;
             if (!confirm(`Delete the result "${title}"? This can't be undone.`)) return;
             await deleteDoc(doc(window.db, "users", window.currentUser.uid, "vault", docId));
-            window.renderHistoryVault();
-            if (typeof window.loadAnalyticsHub === 'function') window.loadAnalyticsHub(); // trend chart & mistake vault must drop this record too
-            if (typeof window.loadOfficialCloudTests === 'function') window.loadOfficialCloudTests(); // reattempt-lock status may change
+            window.refreshData();
         };
 
         // ============ ANALYTICS VAULT (trend chart + site-wide mistake vault) ============
@@ -1954,23 +1897,85 @@
         let subjectScoreChartInstance = null;
         let subjectAccuracyChartInstance = null;
 
-        window.loadAnalyticsHub = async function() {
-            if (!window.currentUser || !window.db) return;
-            const q = query(collection(window.db, "users", window.currentUser.uid, "vault"), orderBy("createdAt", "asc"));
-            const snapshot = await getDocs(q);
-            window.allVaultRecords = [];
-            snapshot.forEach(d => window.allVaultRecords.push({ id: d.id, ...d.data() }));
+        // One read per collection per account, shared by every view until invalidated.
+        const cache = { uid: null, vault: null, tests: null };
+        function cached(name, loader) {
+            const uid = window.currentUser && window.currentUser.uid;
+            if (cache.uid !== uid) Object.assign(cache, { uid, vault: null, tests: null });
+            return cache[name] || (cache[name] = loader().catch(e => { cache[name] = null; throw e; }));
+        }
+        function withSummary(r) {
+            const hasKey = !!(r.savedKey && r.savedKey.length);
+            const subs = window.subjectsForRecord(r);
+            const bySub = {};
+            let correct = 0, wrong = 0, marks = 0;
+            subs.forEach(sub => {
+                const st = bySub[sub.name] = calcSubjectStats(sub, r.responses || {}, r.savedKey || [], hasKey);
+                correct += st.correct; wrong += st.wrong; marks += st.marks || 0;
+            });
+            const accuracy = correct + wrong ? Math.round(correct / (correct + wrong) * 1000) / 10 : 0;
+            r.summary = { bySub, correct, wrong, marks, accuracy, total: window.layoutTotal(subs), max: window.maxMarksFor(subs) };
+            return r;
+        }
+        window.attemptsByTest = new Map();
+        window.getVaultRecords = () => cached('vault', async () => {
+            const snap = await getDocs(query(collection(window.db, "users", window.currentUser.uid, "vault"), orderBy("createdAt", "asc")));
+            const records = snap.docs.map(d => withSummary({ id: d.id, ...d.data() }));
+            const map = new Map();
+            records.forEach(r => { if (r.cloudTestId) map.set(r.cloudTestId, [...(map.get(r.cloudTestId) || []), r]); });
+            window.attemptsByTest = map;
+            return window.allVaultRecords = records;
+        });
+        window.getCloudTests = () => cached('tests', async () => {
+            const snap = await getDocs(query(collection(window.db, "cloud_tests"), orderBy("createdAt", "asc")));
+            return snap.docs.map(d => ({ id: d.id, ...d.data() }));
+        });
+        window.invalidateVault = () => { cache.vault = null; };
+        // Single refresh path after delete / wipe / publish.
+        window.refreshData = async function({ tests = false } = {}) {
+            cache.vault = null;
+            if (tests) cache.tests = null;
+            await Promise.all([window.loadOfficialCloudTests(), window.renderHistoryVault(), window.loadAnalyticsHub()]);
+        };
 
+        function renderCharts() {
             renderTrendChart();
             renderLatestPacingOverview();
             renderAccuracyTrendChart();
             renderSubjectSpeedChart();
             renderSubjectScoreChart();
             renderSubjectAccuracyChart();
+        }
+        window.loadAnalyticsHub = async function() {
+            if (!window.currentUser || !window.db) return;
+            await window.getVaultRecords();
+            renderCharts();
         };
 
+        let chartRange = 'all', chartBucket = false;
+        window.setChartRange = v => { chartRange = v; renderCharts(); };
+        window.setChartBucket = on => { chartBucket = on; renderCharts(); };
+        // Applies the Last N filter and, above 60 points, optional averaging into ~40 groups.
+        function makeChart(canvas, config) {
+            const n = config.data.datasets[0].data.length;
+            const start = chartRange === 'all' ? 0 : Math.max(0, n - Number(chartRange));
+            const size = chartBucket && n - start > 60 ? Math.ceil((n - start) / 40) : 1;
+            const labels = [];
+            for (let i = start; i < n; i += size) labels.push(size > 1 ? `T${i + 1}-${Math.min(i + size, n)}` : `T${i + 1}`);
+            config.data.datasets.forEach(d => {
+                const src = d.data;
+                d.data = labels.map((_, b) => {
+                    const v = src.slice(start + b * size, start + (b + 1) * size).filter(x => x != null);
+                    return v.length ? Math.round(v.reduce((a, c) => a + c, 0) / v.length * 10) / 10 : null;
+                });
+            });
+            config.data.labels = labels;
+            setChartScrollWidth(canvas, labels.length);
+            return new Chart(canvas.getContext('2d'), config);
+        }
+
         function setChartScrollWidth(canvas, dataCount) {
-            const minPointWidth = 80;
+            const minPointWidth = 28;
             const wrapper = canvas.parentElement.parentElement;
             const availWidth = wrapper ? wrapper.clientWidth : 600;
             const chartWidth = Math.max(dataCount * minPointWidth, availWidth);
@@ -1987,8 +1992,7 @@
                 canvas.parentElement.style.width = '100%';
                 return;
             }
-            setChartScrollWidth(canvas, scored.length);
-            trendChartInstance = new Chart(canvas.getContext('2d'), {
+            trendChartInstance = makeChart(canvas, {
                 type: 'line',
                 data: {
                     labels: scored.map((r, i) => `T${i + 1}`),
@@ -1997,7 +2001,7 @@
                         borderColor: '#2563eb', backgroundColor: 'rgba(37,99,235,0.1)', fill: true, tension: 0.3
                     }]
                 },
-                options: { responsive: true, maintainAspectRatio: false, scales: { x: { type: 'category', ticks: { autoSkip: false, maxRotation: 45, minRotation: 0 } }, y: { min: -180, max: 720 } }, plugins: { legend: { display: false } } }
+                options: { responsive: true, maintainAspectRatio: false, scales: { x: { type: 'category', ticks: { autoSkip: true, maxRotation: 45, minRotation: 0 } }, y: { min: -180, max: 720 } }, plugins: { legend: { display: false } } }
             });
         }
 
@@ -2013,18 +2017,8 @@
             }
             // Accuracy = (correct / (correct + wrong)) * 100, computed per test using the
             // same dynamic NTA evaluation so it stays consistent with the result breakdown.
-            const accuracyData = scored.map(r => {
-                let totalCorrect = 0, totalWrong = 0;
-                window.subjectsForRecord(r).forEach(sub => {
-                    const stats = calcSubjectStats(sub, r.responses || {}, r.savedKey, true);
-                    totalCorrect += stats.correct;
-                    totalWrong += stats.wrong;
-                });
-                const denom = totalCorrect + totalWrong;
-                return denom > 0 ? Math.round((totalCorrect / denom) * 1000) / 10 : 0;
-            });
-            setChartScrollWidth(canvas, scored.length);
-            accuracyChartInstance = new Chart(canvas.getContext('2d'), {
+            const accuracyData = scored.map(r => r.summary.accuracy);
+            accuracyChartInstance = makeChart(canvas, {
                 type: 'line',
                 data: {
                     labels: scored.map((r, i) => `T${i + 1}`),
@@ -2033,7 +2027,7 @@
                         borderColor: '#16a34a', backgroundColor: 'rgba(22,163,74,0.1)', fill: true, tension: 0.3
                     }]
                 },
-                options: { responsive: true, maintainAspectRatio: false, scales: { x: { type: 'category', ticks: { autoSkip: false, maxRotation: 45, minRotation: 0 } }, y: { min: 0, max: 100, ticks: { callback: v => v + '%' } } }, plugins: { legend: { display: false } } }
+                options: { responsive: true, maintainAspectRatio: false, scales: { x: { type: 'category', ticks: { autoSkip: true, maxRotation: 45, minRotation: 0 } }, y: { min: 0, max: 100, ticks: { callback: v => v + '%' } } }, plugins: { legend: { display: false } } }
             });
         }
 
@@ -2064,18 +2058,17 @@
                     let answered = 0;
                     const resp = r.responses || {};
                     for (let q = rng.start; q <= rng.end; q++) { if (resp[q] && resp[q] !== '-') answered++; }
-                    return m.totalSeconds > 0 && answered > 0 ? Math.round((m.totalSeconds / answered) * 10) / 10 : 0;
+                    return m.totalSeconds > 0 && answered > 0 ? Math.round((m.totalSeconds / answered) * 10) / 10 : (chartBucket ? null : 0);
                 }),
                 borderColor: subjectColors[idx], backgroundColor: subjectColors[idx] + '20',
                 tension: 0.3, fill: false
             }));
-            setChartScrollWidth(canvas, withTiming.length);
-            speedChartInstance = new Chart(canvas.getContext('2d'), {
+            speedChartInstance = makeChart(canvas, {
                 type: 'line',
                 data: { labels: withTiming.map((r, i) => `T${i + 1}`), datasets },
                 options: {
                     responsive: true, maintainAspectRatio: false,
-                    scales: { x: { type: 'category', ticks: { autoSkip: false, maxRotation: 45, minRotation: 0 } }, y: { beginAtZero: true, ticks: { callback: v => v.toFixed(1) + 's' } } },
+                    scales: { x: { type: 'category', ticks: { autoSkip: true, maxRotation: 45, minRotation: 0 } }, y: { beginAtZero: true, ticks: { callback: v => v.toFixed(1) + 's' } } },
                     plugins: { legend: { position: 'bottom', labels: { font: { size: 11 }, boxWidth: 12 } } }
                 }
             });
@@ -2096,20 +2089,18 @@
                 label: subName,
                 data: scored.map(r => {
                     const hasKey = r.savedKey && r.savedKey.length > 0;
-                    const sub = window.subjectsForRecord(r).find(x => x.name === subName);
-                    const stats = calcSubjectStats(sub, r.responses || {}, r.savedKey || [], hasKey);
-                    return hasKey ? stats.marks : null;
+                    const stats = r.summary.bySub[subName];
+                    return hasKey && stats ? stats.marks : null;
                 }),
                 borderColor: subjectColors[subName], backgroundColor: subjectColors[subName] + '20',
                 tension: 0.3, fill: false, spanGaps: true
             }));
-            setChartScrollWidth(canvas, scored.length);
-            subjectScoreChartInstance = new Chart(canvas.getContext('2d'), {
+            subjectScoreChartInstance = makeChart(canvas, {
                 type: 'line',
                 data: { labels: scored.map((r, i) => `T${i + 1}`), datasets },
                 options: {
                     responsive: true, maintainAspectRatio: false,
-                    scales: { x: { type: 'category', ticks: { autoSkip: false, maxRotation: 45, minRotation: 0 } }, y: { min: -50, max: 200 } },
+                    scales: { x: { type: 'category', ticks: { autoSkip: true, maxRotation: 45, minRotation: 0 } }, y: { min: -50, max: 200 } },
                     plugins: { legend: { position: 'bottom', labels: { font: { size: 11 }, boxWidth: 12 } } }
                 }
             });
@@ -2129,21 +2120,20 @@
             const datasets = ['Physics','Chemistry','Botany','Zoology'].map(subName => ({
                 label: subName,
                 data: scored.map(r => {
-                    const sub = window.subjectsForRecord(r).find(x => x.name === subName);
-                    const stats = calcSubjectStats(sub, r.responses || {}, r.savedKey, true);
+                    const stats = r.summary.bySub[subName];
+                    if (!stats) return null;
                     const denom = stats.correct + stats.wrong;
                     return denom > 0 ? Math.round((stats.correct / denom) * 1000) / 10 : 0;
                 }),
                 borderColor: subjectColors[subName], backgroundColor: subjectColors[subName] + '20',
                 tension: 0.3, fill: false, spanGaps: true
             }));
-            setChartScrollWidth(canvas, scored.length);
-            subjectAccuracyChartInstance = new Chart(canvas.getContext('2d'), {
+            subjectAccuracyChartInstance = makeChart(canvas, {
                 type: 'line',
                 data: { labels: scored.map((r, i) => `T${i + 1}`), datasets },
                 options: {
                     responsive: true, maintainAspectRatio: false,
-                    scales: { x: { type: 'category', ticks: { autoSkip: false, maxRotation: 45, minRotation: 0 } }, y: { min: 0, max: 100, ticks: { callback: v => v + '%' } } },
+                    scales: { x: { type: 'category', ticks: { autoSkip: true, maxRotation: 45, minRotation: 0 } }, y: { min: 0, max: 100, ticks: { callback: v => v + '%' } } },
                     plugins: { legend: { position: 'bottom', labels: { font: { size: 11 }, boxWidth: 12 } } }
                 }
             });
@@ -2186,11 +2176,12 @@
 
         window.wipeHistory = async function() {
             if(!confirm("⚠️ Delete ALL past records?")) return;
-            const q = await getDocs(collection(window.db, "users", window.currentUser.uid, "vault"));
-            q.forEach(async (d) => await deleteDoc(d.ref));
-            window.allVaultRecords = [];
-            window.renderHistoryVault();
-            if (typeof window.loadOfficialCloudTests === 'function') window.loadOfficialCloudTests(); // reattempt locks were tied to those records
+            if (!window.currentUser || !window.db) return;
+            try {
+                const snap = await getDocs(collection(window.db, "users", window.currentUser.uid, "vault"));
+                await Promise.all(snap.docs.map(d => deleteDoc(d.ref)));
+            } catch (e) { alert('Some records could not be deleted: ' + e.message); }
+            await window.refreshData(); // reattempt status is derived from these records
         };
 
         window.toggleWrongOnly = function() {
@@ -2486,7 +2477,7 @@
             document.querySelectorAll('.view-panel').forEach(el => el.classList.remove('active'));
             document.querySelectorAll('.nav-tab').forEach(el => el.classList.remove('active'));
             document.getElementById(viewId).classList.add('active');
-            tabElement.classList.add('active');
+            if (tabElement) tabElement.classList.add('active');
             if (viewId === 'analytics-view' && typeof window.loadAnalyticsHub === 'function') window.loadAnalyticsHub();
         };
 
@@ -2520,13 +2511,7 @@
             const testsTaken = scored.length;
             const questionsSolved = recs.reduce((sum, r) => sum + (r.attempted || 0), 0);
             let totalCorrect = 0, totalWrong = 0;
-            scored.forEach(r => {
-                const subs = window.subjectsForRecord(r);
-                subs.forEach(sub => {
-                    const s = calcSubjectStats(sub, r.responses || {}, r.savedKey || [], true);
-                    totalCorrect += s.correct; totalWrong += s.wrong;
-                });
-            });
+            scored.forEach(r => { totalCorrect += r.summary.correct; totalWrong += r.summary.wrong; });
             const accuracy = (totalCorrect + totalWrong) > 0 ? Math.round(totalCorrect / (totalCorrect + totalWrong) * 1000) / 10 : 0;
             const bestScore = scored.length > 0 ? Math.max(...scored.map(r => r.marks)) : null;
             const air = bestScore ? Math.max(1, Math.round(10000 - bestScore * 12)) : null;
@@ -2543,9 +2528,10 @@
             updateGreeting();
         }
 
-        function renderAttemptsView() {
+        async function renderAttemptsView() {
             const tbody = document.getElementById('attempts-rows');
             if (!tbody || !window.currentUser || !window.db) return;
+            if (!(window.allVaultRecords || []).length) await window.getVaultRecords().catch(e => console.warn(e));
             const recs = (window.allVaultRecords || []).slice().sort((a,b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
             if (recs.length === 0) { tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--text-muted);">No attempts yet.</td></tr>'; return; }
             let html = '';
@@ -2554,7 +2540,7 @@
                 let totalC = 0, totalW = 0, accLabel = '—', scoreLabel = '—';
                 if (hasKey) {
                     const subs = window.subjectsForRecord(r);
-                    subs.forEach(sub => { const s = calcSubjectStats(sub, r.responses || {}, r.savedKey, true); totalC += s.correct; totalW += s.wrong; });
+                    totalC = r.summary.correct; totalW = r.summary.wrong;
                     const denom = totalC + totalW;
                     accLabel = denom > 0 ? Math.round(totalC / denom * 1000) / 10 + '%' : '—';
                     scoreLabel = (typeof r.marks === 'number' ? r.marks : '—') + '/' + window.maxMarksFor(subs);
@@ -2575,22 +2561,6 @@
 
         // ---- BROWSE TESTS: sequential naming + search + attempt-state routing ----
         window._cloudTestCache = [];
-
-        window.loadOfficialCloudTests = (function(orig) {
-            return async function() {
-                if (typeof orig === 'function') await orig();
-                // Re-render into the browse view container with sequential T1/T2 naming
-                const browseContainer = document.getElementById('browse-tests-container');
-                if (!browseContainer || !window.db || !window.currentUser) return;
-                const q = query(collection(window.db, 'cloud_tests'), orderBy('createdAt', 'asc'));
-                const snap = await getDocs(q);
-                window._cloudTestCache = [];
-                snap.forEach(d => window._cloudTestCache.push({ id: d.id, ...d.data() }));
-                window.filterCloudTests();
-                const ovCount = document.getElementById('ov-test-count');
-                if (ovCount) ovCount.innerText = window._cloudTestCache.length + ' tests available';
-            };
-        })(window.loadOfficialCloudTests);
 
         window.filterCloudTests = function() {
             const browseContainer = document.getElementById('browse-tests-container');
@@ -2633,13 +2603,19 @@
         };
 
         // ---- LEADERBOARD ----
-        window.getCompetitors = function() { return JSON.parse(localStorage.getItem('vb-competitors') || '[]'); };
+        const newId = () => (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2);
+        window.getCompetitors = function() {
+            const list = JSON.parse(localStorage.getItem('vb-competitors') || '[]');
+            if (list.some(c => !c.id)) { list.forEach(c => c.id = c.id || newId()); window.saveCompetitors(list); }
+            return list;
+        };
         window.saveCompetitors = function(list) { localStorage.setItem('vb-competitors', JSON.stringify(list)); };
 
         window.addCompetitor = function() {
             const name = document.getElementById('comp-name').value.trim();
             if (!name) return alert('Enter a competitor name.');
             const entry = {
+                id: newId(),
                 name,
                 test: document.getElementById('comp-test').value.trim() || '—',
                 phy: parseInt(document.getElementById('comp-phy').value) || 0,
@@ -2655,10 +2631,8 @@
             window.renderLeaderboard();
         };
 
-        window.removeCompetitor = function(idx) {
-            const list = window.getCompetitors();
-            list.splice(idx, 1);
-            window.saveCompetitors(list);
+        window.removeCompetitor = function(id) {
+            window.saveCompetitors(window.getCompetitors().filter(c => c.id !== id));
             window.renderLeaderboard();
         };
 
@@ -2683,7 +2657,7 @@
             allEntries.forEach((e, i) => {
                 const rankBadge = i === 0 ? '🥇' : i === 1 ? '🥈' : i === 2 ? '🥉' : '#' + (i + 1);
                 const youStyle = e.isYou ? 'background:#fff7ed;font-weight:700;' : '';
-                const removeBtn = e.isYou ? '' : `<button class="btn btn-outline" style="padding:2px 8px;font-size:10px;color:var(--danger);border-color:var(--danger);" onclick="window.removeCompetitor(${comps.indexOf(e)})">✕</button>`;
+                const removeBtn = e.isYou ? '' : `<button class="btn btn-outline" style="padding:2px 8px;font-size:10px;color:var(--danger);border-color:var(--danger);" onclick="window.removeCompetitor('${e.id}')">✕</button>`;
                 html += `<tr style="${youStyle}">
                     <td>${rankBadge}</td>
                     <td>${e.name}${e.isYou ? ' <span style="color:#f97316;">★</span>' : ''}</td>
@@ -2710,7 +2684,7 @@
                 canvas.getContext('2d').clearRect(0, 0, canvas.width, canvas.height);
                 return;
             }
-            const latest = recs[recs.length - 1];
+            const latest = recs.find(r => r.id === window.activeHistoryDocId) || recs[recs.length - 1];
             const resp = latest.responses || {};
             const key = latest.savedKey || [];
             const timing = latest.timing || {};
@@ -2730,7 +2704,8 @@
                 else if (isFast && !isCorrect) fastWrong.push(point);
                 else slowWrong.push(point);
             }
-            const quadrantData = (data, color, label) => ({ label, data, backgroundColor: color + 'cc', borderColor: color, pointRadius: 5, pointHoverRadius: 7 });
+            const dot = fastCorrect.length + slowCorrect.length + fastWrong.length + slowWrong.length > 100 ? 3 : 5;
+            const quadrantData = (data, color, label) => ({ label, data, backgroundColor: color + 'cc', borderColor: color, pointRadius: dot, pointHoverRadius: dot + 2 });
             scatterChartInstance = new Chart(canvas.getContext('2d'), {
                 type: 'scatter',
                 data: { datasets: [
@@ -2768,6 +2743,17 @@
 
         function reviewLocalKey(docId) { return `vb-review-${docId || 'local'}`; }
 
+        // Best-effort: keep only the 50 most recently saved review drafts.
+        function pruneReviewCache() {
+            try {
+                const at = k => { try { return JSON.parse(localStorage.getItem(k)).savedAt || 0; } catch (e) { return 0; } };
+                Object.keys(localStorage).filter(k => k.startsWith('vb-review-'))
+                    .sort((a, b) => at(b) - at(a)).slice(50)
+                    .forEach(k => localStorage.removeItem(k));
+            } catch (e) {}
+        }
+        pruneReviewCache();
+
         function setReviewChip(text) {
             const chip = document.getElementById('review-save-chip');
             if (chip) chip.innerText = text;
@@ -2781,7 +2767,10 @@
             reviewSaveTimer = setTimeout(async () => {
                 const docId = window.activeHistoryDocId;
                 const payload = { topics: window.currentTopics || {}, qNotes: window.currentQNotes || {} };
-                try { localStorage.setItem(reviewLocalKey(docId), JSON.stringify(payload)); } catch (e) {}
+                try { localStorage.setItem(reviewLocalKey(docId), JSON.stringify({ ...payload, savedAt: Date.now() })); } catch (e) {}
+                pruneReviewCache();
+                const rec = window.allVaultRecords.find(r => r.id === docId);
+                if (rec) Object.assign(rec, payload);
                 if (docId && window.currentUser && window.db) {
                     try {
                         await updateDoc(doc(window.db, "users", window.currentUser.uid, "vault", docId), payload);
@@ -2886,7 +2875,9 @@
             btn.style.display = examLive ? 'none' : 'inline-flex';
             btn.disabled = !!examLive;
         };
-        setInterval(window.syncReviewButtonState, 800);
+        const examViewEl = document.getElementById('exam-view');
+        if (examViewEl) new MutationObserver(window.syncReviewButtonState).observe(examViewEl, { attributes: true, attributeFilter: ['class'] });
+        window.syncReviewButtonState();
     </script>
 
     <!-- ===== STUDY PLANNER MODALS ===== -->
@@ -3002,7 +2993,7 @@
         };
 
         // attempts made BEFORE the deadline (or any attempt if no deadline) count as "completed on time"
-        function attemptsFor(testId) { return recs().filter(r => r.cloudTestId === testId); }
+        function attemptsFor(testId) { return window.attemptsByTest.get(testId) || []; }
         function testStatus(t) {
             const atts = attemptsFor(t.id);
             const due = t.dueDate ? new Date(t.dueDate) : null;
@@ -3173,9 +3164,8 @@
         };
 
         // Called right after any test result is archived.
-        function onTestCompleted(title, cloudTestId, docId) {
+        async function onTestCompleted(title, cloudTestId, docId) {
             const nowIso = new Date().toISOString();
-            if (docId && !recs().some(r => r.id === docId)) recs().push({ id: docId, title, cloudTestId: cloudTestId || null, createdAt: nowIso });
             // (a) completing an assigned revision test → battery to 100%
             const tl = (title || '').trim().toLowerCase();
             Object.values(P.plans).forEach(p => {
@@ -3191,7 +3181,10 @@
             }
             // (c) linked calendar targets auto-complete
             P.targets.forEach(tg => { if (!tg.completed && ((tg.testId && tg.testId === cloudTestId) || (!tg.testId && tg.title.trim().toLowerCase() === tl))) tg.completed = true; });
-            save(); refreshPlanner();
+            save();
+            // Full records (with summary) come from Firestore, never a local stub.
+            await window.refreshData({ tests: false }).catch(e => console.warn(e));
+            refreshPlanner();
         }
 
         // ================= 3. STRICT STREAK TRACKER =================
@@ -3347,7 +3340,7 @@
         (function (orig) {
             window.saveToHistoryVault = async function (title, timeStr, attempted, keyArr, timingObj, cloudTestId, metrics) {
                 const docId = typeof orig === 'function' ? await orig.apply(this, arguments) : null;
-                try { await ensureLoaded(); onTestCompleted(title, cloudTestId, docId); } catch (e) { console.warn(e); }
+                try { await ensureLoaded(); onTestCompleted(title, cloudTestId, docId).catch(e => console.warn(e)); } catch (e) { console.warn(e); }
                 return docId;
             };
         })(window.saveToHistoryVault);
@@ -3355,7 +3348,7 @@
         // Deadlines & day boundaries pass while the tab is open — re-evaluate every minute.
         setInterval(() => { if (uid() && loadedFor === uid()) refreshPlanner(); }, 60000);
         // Reset cached planner when the account changes.
-        setInterval(() => { if (loadedFor && loadedFor !== uid()) { loadedFor = null; } }, 2000);
+        window.addEventListener('auth-changed', () => { if (loadedFor && loadedFor !== uid()) loadedFor = null; });
         renderCalendar();
     </script>
 
