@@ -732,11 +732,6 @@
             </div>
         </div>
 
-        <div class="card">
-            <h2>🔬 Accuracy vs. Speed Scatter Plot (4-Quadrant)</h2>
-            <p style="font-size:12px;color:var(--text-muted);margin-bottom:12px;">Every dot is a question from your latest test. Top-right = optimal. Bottom-right = silly errors. Top-left = slow but correct. Bottom-left = concept blind spots.</p>
-            <div style="height:360px;position:relative;"><canvas id="scatter-chart"></canvas></div>
-        </div>
     </div>
 
     <!-- 2. LOCAL UPLOAD VIEW -->
@@ -959,6 +954,13 @@
                     
                     <!-- NEGATIVE MARKING & PENALTY ANALYTICS -->
                     <div id="penalty-analytics-section"></div>
+
+                    <div class="card">
+                        <h2>🔬 Accuracy vs. Speed Scatter Plot (4-Quadrant)</h2>
+                        <p style="font-size:12px;color:var(--text-muted);margin-bottom:12px;">Every dot is a timed, answered question from this test. Fast means 60s or less.</p>
+                        <p id="scatter-empty" style="display:none;font-size:13px;color:var(--text-muted);"></p>
+                        <div id="scatter-wrap" style="height:360px;position:relative;"><canvas id="scatter-chart"></canvas></div>
+                    </div>
                     
                     <div id="detailed-results-container"></div>
                 </div>
@@ -1971,6 +1973,7 @@
             });
             config.data.labels = labels;
             setChartScrollWidth(canvas, labels.length);
+            canvas.zoomConfig = cloneConfig(config);
             return new Chart(canvas.getContext('2d'), config);
         }
 
@@ -2399,6 +2402,7 @@
         }
 
         function renderResultGrid() {
+            renderScatterPlot(); // viewed test only
             const container = document.getElementById('detailed-results-container');
             container.innerHTML = '';
             const activeResp = window.currentResponses || {};
@@ -2675,63 +2679,98 @@
         };
 
         // ---- SCATTER PLOT (Accuracy vs Speed, 4-quadrant) ----
+        const cloneConfig = o => Array.isArray(o) ? o.map(cloneConfig)
+            : (o && o.constructor === Object) ? Object.fromEntries(Object.entries(o).map(([k, v]) => [k, cloneConfig(v)])) : o;
+
         function renderScatterPlot() {
             const canvas = document.getElementById('scatter-chart');
             if (!canvas || typeof Chart === 'undefined') return;
-            if (scatterChartInstance) scatterChartInstance.destroy();
-            const recs = (window.allVaultRecords || []).filter(r => r.timing && Object.keys(r.timing).length > 0 && r.savedKey && r.savedKey.length > 0);
-            if (recs.length === 0) {
-                canvas.getContext('2d').clearRect(0, 0, canvas.width, canvas.height);
-                return;
+            if (scatterChartInstance) { scatterChartInstance.destroy(); scatterChartInstance = null; }
+            const resp = window.currentResponses || {};
+            const key = window.currentAnswerKey || [];
+            const timing = window.currentTiming || {};
+            const subjects = window.getSubjects(resp, key, window.currentCustomRanges);
+            const sets = [[], [], [], []]; // fast-right, slow-right, fast-wrong, slow-wrong
+            if (key.length) {
+                for (let q = 1; q <= window.layoutTotal(subjects); q++) {
+                    const t = timing[q] || 0, ans = resp[q] || '-';
+                    if (!t || ans === '-') continue;
+                    const ok = ans === key[q - 1];
+                    const subject = (subjects.find(x => q >= x.start && q <= x.end) || {}).name || '';
+                    sets[(ok ? 0 : 2) + (t <= 60 ? 0 : 1)].push({ x: t, y: ok ? 1 : 0, q, subject });
+                }
             }
-            const latest = recs.find(r => r.id === window.activeHistoryDocId) || recs[recs.length - 1];
-            const resp = latest.responses || {};
-            const key = latest.savedKey || [];
-            const timing = latest.timing || {};
-            const fastCorrect = [], slowCorrect = [], fastWrong = [], slowWrong = [];
-            const medianTime = 60; // seconds threshold for fast vs slow
-            const scatterTotal = window.layoutTotal(window.subjectsForRecord(latest));
-            for (let q = 1; q <= scatterTotal; q++) {
-                const t = timing[q] || 0;
-                if (t === 0) continue;
-                const ans = resp[q] || '-';
-                if (ans === '-') continue;
-                const isCorrect = ans === key[q - 1];
-                const isFast = t <= medianTime;
-                const point = { x: t, y: isCorrect ? 1 : 0 };
-                if (isFast && isCorrect) fastCorrect.push(point);
-                else if (!isFast && isCorrect) slowCorrect.push(point);
-                else if (isFast && !isCorrect) fastWrong.push(point);
-                else slowWrong.push(point);
-            }
-            const dot = fastCorrect.length + slowCorrect.length + fastWrong.length + slowWrong.length > 100 ? 3 : 5;
-            const quadrantData = (data, color, label) => ({ label, data, backgroundColor: color + 'cc', borderColor: color, pointRadius: dot, pointHoverRadius: dot + 2 });
-            scatterChartInstance = new Chart(canvas.getContext('2d'), {
+            const count = sets.reduce((n, a) => n + a.length, 0);
+            const note = !key.length ? 'Add an answer key above to see this plot.'
+                : !Object.values(timing).some(t => t > 0) ? 'No timing data was recorded for this test.'
+                : !count ? 'No timed, answered questions to plot.' : '';
+            const empty = document.getElementById('scatter-empty');
+            empty.textContent = note;
+            empty.style.display = note ? 'block' : 'none';
+            document.getElementById('scatter-wrap').style.display = note ? 'none' : 'block';
+            if (note) return;
+            const dot = count > 100 ? 3 : 5;
+            const styles = [['#10b981', 'Fast & Correct (Optimal)'], ['#3b82f6', 'Slow & Correct (Efficiency Leak)'],
+                ['#f59e0b', 'Fast & Incorrect (Silly Error)'], ['#ef4444', 'Slow & Incorrect (Concept Blind Spot)']];
+            const config = {
                 type: 'scatter',
-                data: { datasets: [
-                    quadrantData(fastCorrect, '#10b981', 'Fast & Correct (Optimal)'),
-                    quadrantData(slowCorrect, '#3b82f6', 'Slow & Correct (Efficiency Leak)'),
-                    quadrantData(fastWrong, '#f59e0b', 'Fast & Incorrect (Silly Error)'),
-                    quadrantData(slowWrong, '#ef4444', 'Slow & Incorrect (Concept Blind Spot)')
-                ]},
+                data: { datasets: styles.map(([color, label], i) => ({ label, data: sets[i], backgroundColor: color + 'cc', borderColor: color, pointRadius: dot, pointHoverRadius: dot + 2 })) },
                 options: {
                     responsive: true, maintainAspectRatio: false,
                     scales: {
                         x: { title: { display: true, text: 'Time Spent (seconds)' }, min: 0 },
                         y: { title: { display: true, text: 'Correct (1) / Wrong (0)' }, min: -0.3, max: 1.3, ticks: { stepSize: 1, callback: v => v === 1 ? 'Correct' : v === 0 ? 'Wrong' : '' } }
                     },
-                    plugins: { legend: { position: 'bottom', labels: { font: { size: 11 } } }, tooltip: { callbacks: { label: ctx => `${ctx.dataset.label}: ${ctx.parsed.x}s` } } }
+                    plugins: { legend: { position: 'bottom', labels: { font: { size: 11 } } }, tooltip: { callbacks: {
+                        label: ctx => `Q${ctx.raw.q} (${ctx.raw.subject}) · ${ctx.dataset.label.replace(/ \(.*\)$/, '')}: ${ctx.raw.x}s`
+                    } } }
                 }
-            });
+            };
+            canvas.zoomConfig = cloneConfig(config);
+            scatterChartInstance = new Chart(canvas.getContext('2d'), config);
         }
 
-        // Patch loadAnalyticsHub to also render the scatter plot
-        (function(origLoad) {
-            window.loadAnalyticsHub = async function() {
-                if (typeof origLoad === 'function') await origLoad();
-                renderScatterPlot();
-            };
-        })(window.loadAnalyticsHub);
+        // ---- Fullscreen "See More" view ----
+        const zoom = document.createElement('div');
+        zoom.style.cssText = 'display:none;position:fixed;inset:0;z-index:95000;background:var(--bg-body);padding:16px;box-sizing:border-box;flex-direction:column;gap:10px;';
+        zoom.innerHTML = '<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;"><h2 style="margin:0;"></h2><button type="button" class="btn btn-outline">✕ Close</button></div><div style="height:85vh;min-height:0;position:relative;overflow:auto;"></div>';
+        document.body.appendChild(zoom);
+        const zoomTitle = zoom.querySelector('h2'), zoomClose = zoom.querySelector('button'), zoomBody = zoom.lastElementChild;
+        let zoomChart = null;
+        function closeChartZoom() {
+            if (zoomChart) { zoomChart.destroy(); zoomChart = null; }
+            zoomBody.innerHTML = '';
+            zoom.style.display = 'none';
+        }
+        function openChartZoom(id, title) {
+            closeChartZoom();
+            const el = document.getElementById(id);
+            zoomTitle.textContent = title;
+            zoom.style.display = 'flex';
+            if (id === 'pacing-overview') {
+                zoomBody.innerHTML = `<div style="font-size:20px;line-height:2;">${el.innerHTML}</div>`;
+            } else if (typeof Chart !== 'undefined' && Chart.getChart(el) && el.zoomConfig) {
+                const canvas = zoomBody.appendChild(document.createElement('canvas'));
+                zoomChart = new Chart(canvas, cloneConfig(el.zoomConfig));
+            } else {
+                zoomBody.textContent = 'No data to chart yet.';
+            }
+            zoomClose.focus();
+        }
+        zoomClose.onclick = closeChartZoom;
+        document.addEventListener('keydown', e => { if (e.key === 'Escape' && zoom.style.display !== 'none') closeChartZoom(); });
+        ['trend-chart', 'pacing-overview', 'accuracy-chart', 'speed-chart', 'subject-score-chart', 'subject-accuracy-chart', 'scatter-chart'].forEach(id => {
+            const h2 = document.getElementById(id)?.closest('.card')?.querySelector('h2');
+            if (!h2) return console.warn('No card header for', id);
+            const title = h2.textContent.trim();
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'btn btn-outline';
+            btn.textContent = '⛶ See More';
+            btn.style.cssText = 'float:right;margin-left:auto;font-size:12px;padding:2px 8px;width:auto;';
+            btn.onclick = () => openChartZoom(id, title);
+            h2.appendChild(btn);
+        });
 
         // ============ INTERACTIVE FULLSCREEN REVIEW MODE ============
         // Opens only for finalized (submitted) results — cloud or local sandbox.
