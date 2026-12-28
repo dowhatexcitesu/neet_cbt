@@ -370,6 +370,10 @@
             .review-pdf-pane { flex: 0 0 45%; position: relative; }
             .review-q-pane { flex: 1 1 auto; }
         }
+            #analytics-view .grid-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+        #analytics-view .card { min-width: 0; }
+        .chart-empty { font-size: 13px; color: var(--text-muted); padding: 40px 8px; text-align: center; }
+        @media (max-width: 900px) { #analytics-view .grid-2 { grid-template-columns: minmax(0, 1fr); gap: 0; } }
     </style>
     <!-- ===== STUDY PLANNER ADD-ON STYLES (categories · memory index · streak · calendar) ===== -->
     <style id="planner-styles">
@@ -523,7 +527,7 @@
         <div class="nav-tab" id="tab-analytics" onclick="switchMainView('analytics-view', this);">📊 Analytics</div>
         <div class="nav-group-label">Practice & Tests</div>
         <div class="nav-tab" id="tab-browse" onclick="switchMainView('browse-view', this); window.loadOfficialCloudTests();">📚 Browse Tests</div>
-        <div class="nav-tab" id="tab-leaderboard" onclick="switchMainView('leaderboard-view', this); window.renderLeaderboard();">🏆 Rank Leaderboard</div>
+        <div class="nav-tab" id="tab-leaderboard" onclick="(async () => { switchMainView('leaderboard-view', this); await window.renderLeaderboard(); })()">🏆 Rank Leaderboard</div>
         <div class="nav-tab" id="tab-upload" onclick="switchMainView('local-upload-view', this)">🧪 Local Sandbox</div>
         <div class="nav-group-label">Account & Admin</div>
         <div class="nav-tab admin-only" id="admin-nav-tab" onclick="switchMainView('admin-view', this); window.loadAdminTests();">📤 Admin Upload Panel</div>
@@ -1408,12 +1412,12 @@
 
         // Resolves the subject layout for a payload: manual override first, then the
         // answer-key length, then the highest question number present in the responses.
-        window.getSubjects = function(resp, key, custom) {
+        window.getSubjects = function(resp, key, custom, templateTotal) {
             const c = window.normalizeCustomRanges(custom !== undefined ? custom : window.currentCustomRanges);
             if (c) return SUBJECT_NAMES.map(n => ({ name: n, start: c[n].start, end: c[n].end, secBStart: null }));
             // The selected duration is the source of truth for question count;
             // the answer key / responses only fill in when no template is active.
-            let total = window.currentTemplateTotal || 0;
+            let total = (templateTotal !== undefined ? templateTotal : window.currentTemplateTotal) || 0;
             if (!total && key && key.length) total = key.length;
             if (!total && resp) {
                 const nums = Object.keys(resp).map(Number).filter(n => !isNaN(n));
@@ -1438,7 +1442,7 @@
 
         // Subjects for a stored vault record.
         window.subjectsForRecord = function(r) {
-            return window.getSubjects(r.responses || {}, r.savedKey || [], r.customRanges || null);
+            return window.getSubjects(r.responses || {}, r.savedKey || [], r.customRanges || null, r.totalQuestions || 0);
         };
 
         let totalQuestions = 200;
@@ -1756,6 +1760,7 @@
                     customRanges: window.currentCustomRanges || null,
                     subjectTimingMetrics: subjectTimingMetrics || {},
                     marks: marks,
+                    totalQuestions: window.layoutTotal(subjects),
                     cloudTestId: cloudTestId || null,
                     createdAt: new Date().toISOString()
                 });
@@ -1825,6 +1830,7 @@
                 window.currentTiming = data.timing || {};
                 // Use the archived metrics if present; for older records that predate
                 // this feature, compute them on-the-fly from the raw timing object.
+                window.currentTemplateTotal = data.totalQuestions || null; // never the last exam's
                 window.currentCustomRanges = window.normalizeCustomRanges(data.customRanges || null);
                 window.currentQNotes = data.qNotes || {};
                 window.currentSubjectTimingMetrics = data.subjectTimingMetrics && Object.keys(data.subjectTimingMetrics).length > 0
@@ -1856,6 +1862,7 @@
                 
                 renderResultGrid();
                 document.getElementById('result-view').classList.add('active');
+                renderScatterPlot(); // draw again now that the card is visible
                 document.getElementById('result-view').scrollTop = 0;
             }
         };
@@ -1940,13 +1947,33 @@
             await Promise.all([window.loadOfficialCloudTests(), window.renderHistoryVault(), window.loadAnalyticsHub()]);
         };
 
+        const EMPTY_NOTES = {
+            'trend-chart': 'No scored tests yet. Submit a test with an answer key to see your score trend.',
+            'accuracy-chart': 'No accuracy data yet. Add an answer key to a submitted test.',
+            'speed-chart': 'No timing data yet. Answer questions in a timed test to see your speed.',
+            'subject-score-chart': 'No subject scores yet. Add an answer key to a submitted test.',
+            'subject-accuracy-chart': 'No subject accuracy yet. Add an answer key to a submitted test.'
+        };
         function renderCharts() {
-            renderTrendChart();
-            renderLatestPacingOverview();
-            renderAccuracyTrendChart();
-            renderSubjectSpeedChart();
-            renderSubjectScoreChart();
-            renderSubjectAccuracyChart();
+            const wraps = Object.keys(EMPTY_NOTES).map(id => document.getElementById(id).closest('.chart-scroll-wrapper'));
+            wraps.forEach(w => { w.hidden = false; }); // measure widths while visible
+            [renderTrendChart, renderLatestPacingOverview, renderAccuracyTrendChart, renderSubjectSpeedChart,
+             renderSubjectScoreChart, renderSubjectAccuracyChart].forEach(fn => {
+                try { fn(); } catch (e) { console.warn(fn.name, e); } // one failure must not blank the rest
+            });
+            Object.entries(EMPTY_NOTES).forEach(([id, message], i) => {
+                const chart = typeof Chart !== 'undefined' && Chart.getChart(document.getElementById(id));
+                const has = !!chart && chart.data.datasets.some(d => d.data.some(v => id === 'speed-chart' ? v > 0 : v != null));
+                let note = wraps[i].nextElementSibling;
+                if (!note || !note.classList.contains('chart-empty')) {
+                    note = document.createElement('p');
+                    note.className = 'chart-empty';
+                    wraps[i].after(note);
+                }
+                note.textContent = message;
+                note.hidden = has;
+                wraps[i].hidden = !has;
+            });
         }
         window.loadAnalyticsHub = async function() {
             if (!window.currentUser || !window.db) return;
@@ -1972,6 +1999,7 @@
                 });
             });
             config.data.labels = labels;
+            if (labels.length <= 3) config.data.datasets.forEach(d => { d.pointRadius = 6; });
             setChartScrollWidth(canvas, labels.length);
             canvas.zoomConfig = cloneConfig(config);
             return new Chart(canvas.getContext('2d'), config);
@@ -2640,9 +2668,10 @@
             window.renderLeaderboard();
         };
 
-        window.renderLeaderboard = function() {
+        window.renderLeaderboard = async function() {
             const tbody = document.getElementById('leaderboard-rows');
             if (!tbody) return;
+            if (window.currentUser && !(window.allVaultRecords || []).length) await window.getVaultRecords().catch(e => console.warn(e));
             const comps = window.getCompetitors();
             // Add "You" as the latest scored test
             const recs = (window.allVaultRecords || []).filter(r => typeof r.marks === 'number');
@@ -2693,9 +2722,9 @@
             const sets = [[], [], [], []]; // fast-right, slow-right, fast-wrong, slow-wrong
             if (key.length) {
                 for (let q = 1; q <= window.layoutTotal(subjects); q++) {
-                    const t = timing[q] || 0, ans = resp[q] || '-';
+                    const t = timing[q] || 0, ans = String(resp[q] || '-').trim();
                     if (!t || ans === '-') continue;
-                    const ok = ans === key[q - 1];
+                    const ok = ans === String(key[q - 1] || '').trim();
                     const subject = (subjects.find(x => q >= x.start && q <= x.end) || {}).name || '';
                     sets[(ok ? 0 : 2) + (t <= 60 ? 0 : 1)].push({ x: t, y: ok ? 1 : 0, q, subject });
                 }
@@ -2744,6 +2773,7 @@
         }
         function openChartZoom(id, title) {
             closeChartZoom();
+            if (id === 'scatter-chart') renderScatterPlot(); else renderCharts();
             const el = document.getElementById(id);
             zoomTitle.textContent = title;
             zoom.style.display = 'flex';
@@ -2753,7 +2783,7 @@
                 const canvas = zoomBody.appendChild(document.createElement('canvas'));
                 zoomChart = new Chart(canvas, cloneConfig(el.zoomConfig));
             } else {
-                zoomBody.textContent = 'No data to chart yet.';
+                zoomBody.textContent = id === 'scatter-chart' ? document.getElementById('scatter-empty').textContent : EMPTY_NOTES[id];
             }
             zoomClose.focus();
         }
