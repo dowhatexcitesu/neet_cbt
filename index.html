@@ -649,14 +649,21 @@
                     <button class="filter-chip" data-cat="revision" onclick="window.setBrowseFilter('cat','revision',this)">🔁 Revision</button>
                 </div>
                 <div class="spacer"></div>
-                <label>Status</label>
+                <span style="display:inline-flex;align-items:center;gap:8px;"><label>Status</label>
                 <select id="browse-done-filter" onchange="window.setBrowseFilter('done', this.value)">
                     <option value="all">All</option>
                     <option value="pending">Not attempted</option>
                     <option value="done">Completed</option>
                     <option value="missed">Deadline missed</option>
-                </select>
-                <label>Sort</label>
+                </select></span>
+                <span style="display:inline-flex;align-items:center;gap:8px;"><label for="browse-limit">Show</label>
+                <select id="browse-limit" onchange="window.setBrowseFilter('limit', this.value)">
+                    <option value="10">Latest 10</option>
+                    <option value="50">Latest 50</option>
+                    <option value="100">Latest 100</option>
+                    <option value="all">All</option>
+                </select></span>
+                <span style="display:inline-flex;align-items:center;gap:8px;"><label>Sort</label>
                 <select id="browse-sort" onchange="window.setBrowseFilter('sort', this.value)">
                     <option value="newest">Newest first</option>
                     <option value="oldest">Oldest first</option>
@@ -664,9 +671,10 @@
                     <option value="difficulty">Difficulty (easy → hard)</option>
                     <option value="completion">Completion (pending first)</option>
                     <option value="title">Title (A → Z)</option>
-                </select>
+                </select></span>
             </div>
             <p style="font-size:11px;color:var(--text-muted);margin:-6px 0 12px;">Wrong category? Use the dropdown on any card to re-file it — your override is saved to your account.</p>
+            <p id="browse-summary" aria-live="polite" style="font-size:12px;font-weight:700;color:var(--text-muted);margin:0 0 12px;"></p>
             <div id="browse-tests-container" class="test-grid">
                 <p style="color: var(--text-muted); font-size: 14px;">Loading cloud tests…</p>
             </div>
@@ -993,7 +1001,7 @@
     <script type="module">
         import { initializeApp } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js";
         import { getAuth, GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js";
-        import { getFirestore, collection, addDoc, getDocs, doc, getDoc, setDoc, deleteDoc, updateDoc, orderBy, query, where } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js";
+        import { getFirestore, collection, addDoc, getDocs, doc, getDoc, setDoc, deleteDoc, updateDoc, orderBy, query, where, onSnapshot } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js";
 
         const firebaseConfig = {
             apiKey: (window.env && window.env.VITE_FIREBASE_API_KEY) || "AIzaSyABILiRydStzChUOk1iAvwK5vIFv14eXNo",
@@ -1020,12 +1028,11 @@
             provider = new GoogleAuthProvider();
             window.db = db;
             // Shared handles for embedded trackers; reuse the main site's Firebase app/auth/db.
-            const { onSnapshot } = await import("https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js");
             // Publish the shared Auth/Firestore API before optional Storage initialization.
             window.NT_FIREBASE = { db, auth, onSnapshot, doc, getDoc, setDoc, deleteDoc, collection, getDocs, addDoc, updateDoc, query, where, orderBy,
               getIdToken: () => auth.currentUser?.getIdToken(), storageAvailable: false };
-            try {
-              const { getStorage, ref: storageRef, uploadBytes, getDownloadURL, deleteObject } = await import("https://www.gstatic.com/firebasejs/10.8.0/firebase-storage.js");
+            // Not awaited: pausing here would let the planner script run before the functions it extends exist.
+            import("https://www.gstatic.com/firebasejs/10.8.0/firebase-storage.js").then(({ getStorage, ref: storageRef, uploadBytes, getDownloadURL, deleteObject }) => {
               const storage = getStorage(app);
               Object.assign(window.NT_FIREBASE, {
                 storageAvailable: true,
@@ -1033,7 +1040,7 @@
                 getFileURL: path => getDownloadURL(storageRef(storage, path)),
                 deleteFile: path => deleteObject(storageRef(storage, path))
               });
-            } catch (storageErr) { console.warn('Firebase Storage unavailable; Firestore tracker sync remains active.', storageErr); }
+            }).catch(storageErr => { console.warn('Firebase Storage unavailable; Firestore tracker sync remains active.', storageErr); });
 
         } catch (err) { console.error(err); window.NT_FIREBASE = null; }
 
@@ -1251,7 +1258,7 @@
                         <p>⏱️ ${data.duration} Mins</p>
                         <p style="font-size:11px; color:var(--text-muted);">${dueLabel}</p>
                         <p style="font-size:11px; color:var(--text-muted);">Key: ${data.keyString ? `${data.keyString.split(',').length} answers on file` : 'not uploaded yet'}</p>
-                        <button class="btn btn-outline" style="width:100%; margin-top:8px; color:var(--danger); border-color:var(--danger);" onclick="window.deleteCloudTest('${docSnap.id}', '${data.title.replace(/'/g,"\\'")}')">🗑️ Delete Test</button>
+                        <button class="btn btn-outline" style="width:100%; margin-top:8px; color:var(--danger); border-color:var(--danger);" onclick="window.deleteCloudTest('${docSnap.id}', '${data.title.replace(/'/g,"\\'").replace(/"/g,'&quot;')}')">🗑️ Delete Test</button>
                     </div>`;
             });
         };
@@ -1286,6 +1293,7 @@
         };
 
         window.fetchAndStartCloudTest = async function(testId) {
+            if (!window.currentUser) return alert('Please sign in to start a test.');
             const docSnap = await getDoc(doc(db, "cloud_tests", testId));
             if (docSnap.exists()) {
                 const data = docSnap.data();
@@ -1586,7 +1594,7 @@
             responses = sessionData?.responses || {};
             states = sessionData?.states || {};
             timeSpent = sessionData?.timeSpent || {};
-            timeLeft = sessionData?.timeLeft || (duration * 60);
+            timeLeft = sessionData?.timeLeft ?? (duration * 60);
             qEnterTime = null;
             examPaused = false;
             window.currentQNotes = {};
@@ -1782,6 +1790,11 @@
                 window.activeTestType === 'cloud' ? window.activeCloudTestId : null,
                 subjectTimingMetrics
             );
+            if (!window.activeHistoryDocId) {
+                await saveSessionSnapshot();
+                alert(window.activeTestType === 'cloud' ? 'Your result could not be saved. Check your connection, then open the test again and choose Continue to resubmit.' : 'Your result could not be saved. Check that you are signed in and online.');
+                return;
+            }
             await clearSessionSnapshot(); // so relaunching this cloud test starts fresh, not mid-old-attempt
             
             document.getElementById('vault-note-input').value = "";
@@ -1935,7 +1948,7 @@
                     <td>${scoreLabel}</td>
                     <td style="display:flex; gap:6px; flex-wrap:wrap;">
                         <button class="btn btn-outline" style="padding: 4px 10px; font-size: 11px;" onclick="window.viewHistoricalSheet('${h.id}')">View Breakdown</button>
-                        <button class="btn btn-outline" style="padding: 4px 10px; font-size: 11px; color: var(--danger); border-color: var(--danger);" onclick="window.deleteVaultRecord('${h.id}', '${(h.title||'').replace(/'/g,"\\'")}')">🗑️ Delete</button>
+                        <button class="btn btn-outline" style="padding: 4px 10px; font-size: 11px; color: var(--danger); border-color: var(--danger);" onclick="window.deleteVaultRecord('${h.id}', '${(h.title||'').replace(/'/g,"\\'").replace(/"/g,'&quot;')}')">🗑️ Delete</button>
                     </td>
                 </tr>`;
             });
@@ -3054,7 +3067,7 @@
         const P = { overrides: {}, plans: {}, streak: { missed: {} }, targets: [] };
         window.plannerState = P;
         let loadedFor = null;
-        const BF = { cat: 'all', done: 'all', sort: 'newest' };
+        const BF = { cat: 'all', done: 'all', sort: 'newest', limit: '10' };
         let calCursor = new Date();
 
         // ---- helpers ----
@@ -3133,6 +3146,18 @@
             const dashContainer = document.getElementById('available-tests-container');
             const all = tests();
             const q = ((document.getElementById('browse-search-input') || {}).value || (document.getElementById('test-search-input') || {}).value || '').toLowerCase().trim();
+            const showSummary = (shown, matched) => {
+                const el = document.getElementById('browse-summary');
+                if (!el) return;
+                const pick = id => { const s = document.getElementById(id); return s ? s.options[s.selectedIndex].text : ''; };
+                const typed = (document.getElementById('browse-search-input')?.value || '').trim();
+                const parts = [`Showing ${shown} of ${matched} ${matched === 1 ? 'test' : 'tests'}`];
+                if (typed) parts.push(`matching “${typed}”`);
+                if (BF.cat !== 'all') parts.push(`in ${CAT_LABEL[BF.cat]}`);
+                if (BF.done !== 'all') parts.push(`status: ${pick('browse-done-filter')}`);
+                parts.push(`sorted by ${pick('browse-sort')}`);
+                el.textContent = parts.join(', ');
+            };
             const build = (list, applyFilters) => {
                 let f = list.filter(t => {
                     const seq = `t${all.indexOf(t) + 1}`;
@@ -3147,6 +3172,14 @@
                 });
                 const ts = t => Date.parse(t.createdAt || '') || 0;
                 const sort = applyFilters ? BF.sort : 'newest';
+                const exact = t => q && (`t${all.indexOf(t) + 1}` === q || (t.title || '').toLowerCase() === q) ? 1 : 0;
+                if (applyFilters) {
+                    // Pick the latest N matches first, then sort those. An exact T-number or title is always kept.
+                    const matched = f.length;
+                    f.sort((a, b) => exact(b) - exact(a) || ts(b) - ts(a) || all.indexOf(b) - all.indexOf(a));
+                    if (BF.limit !== 'all') f = f.slice(0, Number(BF.limit));
+                    showSummary(f.length, matched);
+                }
                 f.sort((a, b) => {
                     switch (sort) {
                         case 'oldest': return ts(a) - ts(b);
@@ -3157,6 +3190,7 @@
                         default: return ts(b) - ts(a) || all.indexOf(b) - all.indexOf(a);
                     }
                 });
+                if (applyFilters) f.sort((a, b) => exact(b) - exact(a)); // exact hit shows first
                 return f.map(t => {
                     const idx = all.indexOf(t);
                     const cat = window.testCategory(t);
