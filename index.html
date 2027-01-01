@@ -1029,7 +1029,9 @@
             window.db = db;
             // Shared handles for embedded trackers; reuse the main site's Firebase app/auth/db.
             // Publish the shared Auth/Firestore API before optional Storage initialization.
-            window.NT_FIREBASE = { db, auth, onSnapshot, doc, getDoc, setDoc, deleteDoc, collection, getDocs, addDoc, updateDoc, query, where, orderBy,
+            // Trackers run in iframes. Firestore rejects objects made there, so copy them into this window first.
+            const own = d => JSON.parse(JSON.stringify(d));
+            window.NT_FIREBASE = { db, auth, onSnapshot, doc, getDoc, setDoc: (r, d, o) => setDoc(r, own(d), o), deleteDoc, collection, getDocs, addDoc, updateDoc, query, where, orderBy,
               getIdToken: () => auth.currentUser?.getIdToken(), storageAvailable: false };
             // Not awaited: pausing here would let the planner script run before the functions it extends exist.
             import("https://www.gstatic.com/firebasejs/10.8.0/firebase-storage.js").then(({ getStorage, ref: storageRef, uploadBytes, getDownloadURL, deleteObject }) => {
